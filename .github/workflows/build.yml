@@ -1839,7 +1839,6 @@ import android.graphics.Color
 import android.graphics.Matrix
 import android.graphics.RectF
 import android.os.Bundle
-import android.view.GestureDetector
 import android.view.Gravity
 import android.view.MotionEvent
 import android.view.ScaleGestureDetector
@@ -1973,35 +1972,6 @@ class ZoomView(c: Context) : ImageView(c) {
         }
     })
 
-    private val gd = GestureDetector(c, object : GestureDetector.SimpleOnGestureListener() {
-        override fun onDoubleTap(e: MotionEvent): Boolean {
-            if (scale > minScale * 1.05f) fit() else {
-                val f = 2.5f
-                m.postScale(f, f, e.x, e.y)
-                scale *= f
-                fix()
-                imageMatrix = m
-            }
-            return true
-        }
-
-        override fun onScroll(e1: MotionEvent?, e2: MotionEvent, dx: Float, dy: Float): Boolean {
-            if (scale > minScale * 1.02f) {
-                m.postTranslate(-dx, -dy)
-                fix()
-                imageMatrix = m
-            }
-            return true
-        }
-
-        override fun onFling(e1: MotionEvent?, e2: MotionEvent, vx: Float, vy: Float): Boolean {
-            if (scale <= minScale * 1.02f && Math.abs(vx) > 1200 && Math.abs(vx) > Math.abs(vy)) {
-                onSwipe?.invoke(if (vx < 0) 1 else -1)
-            }
-            return true
-        }
-    })
-
     init {
         scaleType = ScaleType.MATRIX
     }
@@ -2046,9 +2016,56 @@ class ZoomView(c: Context) : ImageView(c) {
         m.postTranslate(dx, dy)
     }
 
+    private var downX = 0f
+    private var downY = 0f
+    private var lastX = 0f
+    private var lastY = 0f
+    private var lastTap = 0L
+    private var multi = false
+
     override fun onTouchEvent(e: MotionEvent): Boolean {
         sd.onTouchEvent(e)
-        if (!sd.isInProgress) gd.onTouchEvent(e)
+        if (sd.isInProgress || e.pointerCount > 1) {
+            multi = true
+            return true
+        }
+        when (e.actionMasked) {
+            MotionEvent.ACTION_DOWN -> {
+                multi = false
+                downX = e.x
+                downY = e.y
+                lastX = e.x
+                lastY = e.y
+            }
+            MotionEvent.ACTION_MOVE -> {
+                if (!multi && scale > minScale * 1.02f) {
+                    m.postTranslate(e.x - lastX, e.y - lastY)
+                    fix()
+                    imageMatrix = m
+                }
+                lastX = e.x
+                lastY = e.y
+            }
+            MotionEvent.ACTION_UP -> {
+                val dx = e.x - downX
+                val dy = e.y - downY
+                if (!multi && scale <= minScale * 1.02f && Math.abs(dx) > 150f && Math.abs(dx) > Math.abs(dy) * 1.5f) {
+                    onSwipe?.invoke(if (dx < 0) 1 else -1)
+                } else if (!multi && Math.abs(dx) < 20f && Math.abs(dy) < 20f) {
+                    val now = System.currentTimeMillis()
+                    if (now - lastTap < 300) {
+                        lastTap = 0
+                        if (scale > minScale * 1.05f) fit() else {
+                            m.postScale(2.5f, 2.5f, e.x, e.y)
+                            scale *= 2.5f
+                            fix()
+                            imageMatrix = m
+                        }
+                    } else lastTap = now
+                }
+                multi = false
+            }
+        }
         return true
     }
 }
