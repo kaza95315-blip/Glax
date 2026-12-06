@@ -1,0 +1,2166 @@
+##### FILE: .github/workflows/build.yml #####
+name: Build APK
+on: [push, workflow_dispatch]
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: ALL_CODE.txt se project files banao
+        run: |
+          python3 - <<'PY'
+          import os, re
+          txt = open('ALL_CODE.txt', encoding='utf-8').read()
+          parts = re.split(r'^##### FILE: (.+?) #####[ \t]*\n', txt, flags=re.M)
+          for i in range(1, len(parts), 2):
+              path = parts[i].strip()
+              if os.path.dirname(path):
+                  os.makedirs(os.path.dirname(path), exist_ok=True)
+              open(path, 'w', encoding='utf-8').write(parts[i + 1].rstrip('\n') + '\n')
+              print('bana:', path)
+          PY
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - uses: gradle/actions/setup-gradle@v3
+        with:
+          gradle-version: '8.5'
+      - name: Build
+        run: gradle assembleDebug --no-daemon --stacktrace
+      - uses: actions/upload-artifact@v4
+        with:
+          name: MeriTijori-APK
+          path: app/build/outputs/apk/debug/app-debug.apk
+
+##### FILE: app/build.gradle #####
+plugins {
+    id 'com.android.application'
+    id 'org.jetbrains.kotlin.android'
+}
+
+android {
+    namespace 'com.abc.myvault'
+    compileSdk 34
+
+    defaultConfig {
+        applicationId "com.abc.myvault"
+        minSdk 26
+        targetSdk 34
+        versionCode 1
+        versionName "1.0"
+    }
+
+    buildTypes {
+        release {
+            minifyEnabled false
+        }
+    }
+    compileOptions {
+        sourceCompatibility JavaVersion.VERSION_17
+        targetCompatibility JavaVersion.VERSION_17
+    }
+    kotlinOptions {
+        jvmTarget = '17'
+    }
+}
+
+dependencies {
+    implementation 'androidx.core:core:1.12.0'
+}
+
+##### FILE: app/src/main/AndroidManifest.xml #####
+<?xml version="1.0" encoding="utf-8"?>
+<manifest xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:tools="http://schemas.android.com/tools">
+
+    <uses-permission android:name="android.permission.READ_EXTERNAL_STORAGE" android:maxSdkVersion="29" />
+    <uses-permission android:name="android.permission.WRITE_EXTERNAL_STORAGE" android:maxSdkVersion="29" />
+    <uses-permission android:name="android.permission.MANAGE_EXTERNAL_STORAGE"
+        tools:ignore="ScopedStorage" />
+
+    <application
+        android:allowBackup="false"
+        android:icon="@mipmap/ic_launcher"
+        android:roundIcon="@mipmap/ic_launcher_round"
+        android:label="@string/app_name"
+        android:largeHeap="true"
+        android:requestLegacyExternalStorage="true"
+        android:theme="@style/AppTheme">
+
+        <activity
+            android:name=".MainActivity"
+            android:exported="true"
+            android:configChanges="orientation|screenSize|keyboardHidden|smallestScreenSize|screenLayout">
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="android.intent.category.LAUNCHER" />
+            </intent-filter>
+        </activity>
+        <activity
+            android:name=".LockActivity"
+            android:exported="false"
+            android:configChanges="orientation|screenSize|keyboardHidden|smallestScreenSize|screenLayout"
+            android:windowSoftInputMode="stateVisible|adjustResize" />
+        <activity
+            android:name=".ImportActivity"
+            android:exported="false"
+            android:configChanges="orientation|screenSize|keyboardHidden|smallestScreenSize|screenLayout" />
+        <activity
+            android:name=".ViewerActivity"
+            android:exported="false"
+            android:configChanges="orientation|screenSize|keyboardHidden|smallestScreenSize|screenLayout" />
+        <activity
+            android:name=".PdfActivity"
+            android:exported="false"
+            android:configChanges="orientation|screenSize|keyboardHidden|smallestScreenSize|screenLayout" />
+
+        <provider
+            android:name="androidx.core.content.FileProvider"
+            android:authorities="${applicationId}.fp"
+            android:exported="false"
+            android:grantUriPermissions="true">
+            <meta-data
+                android:name="android.support.FILE_PROVIDER_PATHS"
+                android:resource="@xml/file_paths" />
+        </provider>
+    </application>
+</manifest>
+
+##### FILE: app/src/main/java/com/abc/myvault/Backup.kt #####
+package com.abc.myvault
+
+import android.content.ContentResolver
+import android.content.Context
+import android.net.Uri
+import android.provider.DocumentsContract
+import android.provider.DocumentsContract.Document
+import android.webkit.MimeTypeMap
+
+object Backup {
+    /** return: [nayi copy, pehle se thi, fail] */
+    fun run(ctx: Context, tree: Uri, progress: (String) -> Unit): IntArray {
+        val cr = ctx.contentResolver
+        val rootUri = DocumentsContract.buildDocumentUriUsingTree(tree, DocumentsContract.getTreeDocumentId(tree))
+        val top = sub(cr, tree, rootUri, "MyVaultBackup") ?: return intArrayOf(0, 0, 1)
+        var copied = 0
+        var skipped = 0
+        var failed = 0
+        for (folder in listOf(Vault.MEDIA, Vault.FILES, Vault.LOCKED)) {
+            val files = Vault.list(ctx, folder)
+            if (files.isEmpty()) continue
+            val dir = sub(cr, tree, top, folder) ?: continue
+            val existing = children(cr, tree, dir)
+            for ((i, f) in files.withIndex()) {
+                progress("$folder  ${i + 1}/${files.size}")
+                val ex = existing[f.name]
+                if (ex != null && ex.second == f.length()) {
+                    skipped++
+                    continue
+                }
+                try {
+                    val mime = MimeTypeMap.getSingleton().getMimeTypeFromExtension(f.extension.lowercase())
+                        ?: "application/octet-stream"
+                    val doc = DocumentsContract.createDocument(cr, dir, mime, f.name)
+                    if (doc == null) {
+                        failed++
+                        continue
+                    }
+                    val n = cr.openOutputStream(doc)!!.use { o -> f.inputStream().use { it.copyTo(o, 256 * 1024) } }
+                    if (n != f.length()) {
+                        try {
+                            DocumentsContract.deleteDocument(cr, doc)
+                        } catch (e: Exception) {
+                        }
+                        failed++
+                    } else copied++
+                } catch (e: Exception) {
+                    failed++
+                }
+            }
+        }
+        return intArrayOf(copied, skipped, failed)
+    }
+
+    private fun children(cr: ContentResolver, tree: Uri, parent: Uri): Map<String, Pair<Uri, Long>> {
+        val out = HashMap<String, Pair<Uri, Long>>()
+        val cu = DocumentsContract.buildChildDocumentsUriUsingTree(tree, DocumentsContract.getDocumentId(parent))
+        cr.query(cu, arrayOf(Document.COLUMN_DOCUMENT_ID, Document.COLUMN_DISPLAY_NAME, Document.COLUMN_SIZE), null, null, null)?.use { c ->
+            while (c.moveToNext()) {
+                val id = c.getString(0)
+                val name = c.getString(1) ?: continue
+                val size = if (c.isNull(2)) -1L else c.getLong(2)
+                out[name] = Pair(DocumentsContract.buildDocumentUriUsingTree(tree, id), size)
+            }
+        }
+        return out
+    }
+
+    private fun sub(cr: ContentResolver, tree: Uri, parent: Uri, name: String): Uri? {
+        val ex = children(cr, tree, parent)[name]
+        if (ex != null) return ex.first
+        return try {
+            DocumentsContract.createDocument(cr, parent, Document.MIME_TYPE_DIR, name)
+        } catch (e: Exception) {
+            null
+        }
+    }
+}
+
+##### FILE: app/src/main/java/com/abc/myvault/ImportActivity.kt #####
+package com.abc.myvault
+
+import android.app.AlertDialog
+import android.content.Intent
+import android.graphics.Color
+import android.graphics.Typeface
+import android.media.MediaScannerConnection
+import android.os.Bundle
+import android.os.Environment
+import android.view.Gravity
+import android.view.WindowManager
+import android.widget.GridView
+import android.widget.LinearLayout
+import android.widget.TextView
+import java.io.File
+
+class ImportActivity : SecureActivity() {
+    private lateinit var grid: GridView
+    private lateinit var info: TextView
+    private lateinit var moveBtn: TextView
+    private var adapter: GridAdapter? = null
+    private var items: List<File> = emptyList()
+    private var busy = false
+
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+        window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        if (!Access.has(this)) {
+            toast(this, "पहले 'सभी फाइलों का एक्सेस' की इजाज़त दो")
+            finish()
+            return
+        }
+        val root = LinearLayout(this)
+        root.orientation = LinearLayout.VERTICAL
+        root.setBackgroundColor(BG)
+
+        val top = LinearLayout(this)
+        top.orientation = LinearLayout.HORIZONTAL
+        top.gravity = Gravity.CENTER_VERTICAL
+        top.setBackgroundColor(BAR)
+        top.setPadding(dp(8), dp(6), dp(8), dp(6))
+        val back = tv(this, "←", 24f, Color.WHITE)
+        back.setPadding(dp(12), dp(6), dp(16), dp(6))
+        back.setOnClickListener { finish() }
+        top.addView(back)
+        val t = tv(this, "फोन से तिजोरी में लाओ", 18f, Color.WHITE)
+        t.typeface = Typeface.DEFAULT_BOLD
+        top.addView(t, LinearLayout.LayoutParams(0, WRAP, 1f))
+        val all = tv(this, "सब चुनो", 14f, ACC)
+        all.setPadding(dp(12), dp(8), dp(12), dp(8))
+        all.setOnClickListener { selectAll() }
+        top.addView(all)
+        root.addView(top, LinearLayout.LayoutParams(MATCH, WRAP))
+
+        info = tv(this, "", 13f, SUB)
+        info.setPadding(dp(16), dp(8), dp(16), dp(8))
+        root.addView(info, LinearLayout.LayoutParams(MATCH, WRAP))
+
+        grid = GridView(this)
+        grid.numColumns = 3
+        grid.stretchMode = GridView.STRETCH_COLUMN_WIDTH
+        grid.horizontalSpacing = dp(2)
+        grid.verticalSpacing = dp(2)
+        grid.setOnItemClickListener { _, _, p, _ ->
+            val a = adapter
+            if (a != null) {
+                val k = items[p].absolutePath
+                if (!a.selected.remove(k)) a.selected.add(k)
+                a.notifyDataSetChanged()
+                upd()
+            }
+        }
+        grid.setOnItemLongClickListener { _, _, p, _ ->
+            Viewer.files = items
+            startActivity(Intent(this, ViewerActivity::class.java).putExtra("i", p))
+            true
+        }
+        root.addView(grid, LinearLayout.LayoutParams(MATCH, 0, 1f))
+
+        moveBtn = tv(this, "", 16f, Color.WHITE)
+        moveBtn.gravity = Gravity.CENTER
+        moveBtn.setBackgroundColor(ACC)
+        moveBtn.setPadding(dp(16), dp(16), dp(16), dp(16))
+        moveBtn.setOnClickListener { move() }
+        root.addView(moveBtn, LinearLayout.LayoutParams(MATCH, WRAP))
+        setContentView(root)
+        upd()
+        scan()
+    }
+
+    private fun upd() {
+        val n = adapter?.selected?.size ?: 0
+        moveBtn.text = "तिजोरी में मूव करो ($n)"
+    }
+
+    private fun selectAll() {
+        val a = adapter ?: return
+        if (a.selected.size == items.size) a.selected.clear() else items.forEach { a.selected.add(it.absolutePath) }
+        a.notifyDataSetChanged()
+        upd()
+    }
+
+    private fun scan() {
+        info.text = "फोन में फोटो-वीडियो खोज रहा हूँ…"
+        Thread {
+            val out = ArrayList<File>()
+            val base = Environment.getExternalStorageDirectory()
+            walk(base, base, out)
+            out.sortByDescending { it.lastModified() }
+            runOnUiThread {
+                items = out
+                adapter = GridAdapter(this, out, false)
+                grid.adapter = adapter
+                info.text = "${out.size} फाइलें मिलीं. टैप = चुनो, दबाकर रखो = बड़ा देखो"
+                upd()
+            }
+        }.start()
+    }
+
+    private fun walk(d: File, base: File, out: MutableList<File>) {
+        val kids = d.listFiles() ?: return
+        if (kids.any { it.name == ".nomedia" }) return
+        for (k in kids) {
+            if (k.name.startsWith(".")) continue
+            if (k.isDirectory) {
+                if (d == base && k.name == "Android") {
+                    val m = File(k, "media")
+                    if (m.isDirectory) walk(m, base, out)
+                    continue
+                }
+                walk(k, base, out)
+            } else if (Vault.kind(k) < 2) out.add(k)
+        }
+    }
+
+    private fun move() {
+        if (busy) return
+        val a = adapter ?: return
+        val sel = items.filter { a.selected.contains(it.absolutePath) }
+        if (sel.isEmpty()) {
+            toast(this, "पहले कुछ चुनो")
+            return
+        }
+        AlertDialog.Builder(this).setTitle("${sel.size} फाइलें मूव करें?")
+            .setMessage("पहले हर फाइल तिजोरी में कॉपी होगी और साइज़ मिलाकर जाँची जाएगी. उसके बाद तुमसे पूछकर ही फोन की गैलरी से पुरानी फाइलें हटेंगी.")
+            .setPositiveButton("शुरू करो") { _, _ -> doMove(sel) }
+            .setNegativeButton("रद्द", null).show()
+    }
+
+    private fun doMove(sel: List<File>) {
+        busy = true
+        val p = Progress(this, "कॉपी और जाँच")
+        p.show()
+        Thread {
+            val good = ArrayList<File>()
+            var bad = 0
+            for ((i, f) in sel.withIndex()) {
+                p.set("${i + 1}/${sel.size}\n${f.name}")
+                val dest = Vault.unique(Vault.dir(this, Vault.MEDIA), f.name)
+                if (Vault.copyVerified(f, dest)) good.add(f) else bad++
+            }
+            Vault.log(this, "फोन से कॉपी: ${good.size} ठीक, $bad फेल")
+            p.close()
+            runOnUiThread {
+                busy = false
+                askDelete(good, bad)
+            }
+        }.start()
+    }
+
+    private fun askDelete(good: List<File>, bad: Int) {
+        if (good.isEmpty()) {
+            toast(this, "कोई फाइल कॉपी नहीं हो सकी (जगह कम है या इजाज़त नहीं?)")
+            return
+        }
+        var m = "${good.size} फाइलें तिजोरी में सुरक्षित हैं और साइज़ से जाँच ली गईं."
+        if (bad > 0) m += "\n$bad फाइलें कॉपी नहीं हो सकीं (वो नहीं हटेंगी)."
+        m += "\n\nअब फोन की गैलरी से पुरानी फाइलें हटाऊँ? (फिर वे सिर्फ़ तुम्हारे ऐप में रहेंगी)"
+        AlertDialog.Builder(this).setCancelable(false).setTitle("कॉपी पूरी ✔").setMessage(m)
+            .setPositiveButton("हाँ, हटाओ") { _, _ -> removeOriginals(good) }
+            .setNegativeButton("नहीं, रहने दो") { _, _ -> scan() }
+            .show()
+    }
+
+    private fun removeOriginals(good: List<File>) {
+        busy = true
+        val p = Progress(this, "पुरानी फाइलें हटा रहा हूँ")
+        p.show()
+        Thread {
+            val paths = ArrayList<String>()
+            var failed = 0
+            for (f in good) {
+                val path = f.absolutePath
+                if (f.delete()) paths.add(path) else failed++
+            }
+            try {
+                MediaScannerConnection.scanFile(this, paths.toTypedArray(), null, null)
+            } catch (e: Exception) {
+            }
+            Vault.log(this, "फोन की गैलरी से हटाया: ${paths.size}, न हट सकीं: $failed")
+            p.close()
+            runOnUiThread {
+                busy = false
+                toast(this, "${paths.size} हट गईं" + if (failed > 0) ", $failed नहीं हट सकीं (कॉपी तिजोरी में सुरक्षित है)" else "")
+                scan()
+            }
+        }.start()
+    }
+}
+
+##### FILE: app/src/main/java/com/abc/myvault/LockActivity.kt #####
+package com.abc.myvault
+
+import android.app.Activity
+import android.graphics.Color
+import android.graphics.Typeface
+import android.os.Bundle
+import android.text.InputType
+import android.view.Gravity
+import android.view.WindowManager
+import android.view.inputmethod.EditorInfo
+import android.widget.EditText
+import android.widget.ImageView
+import android.widget.LinearLayout
+import android.widget.TextView
+
+class LockActivity : Activity() {
+    private var first = false
+    private var firstPin: String? = null
+    private var lockedUntil = 0L
+    private lateinit var msg: TextView
+    private lateinit var et: EditText
+
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+        if (Pin.secure(this)) window.setFlags(WindowManager.LayoutParams.FLAG_SECURE, WindowManager.LayoutParams.FLAG_SECURE)
+        first = !Pin.hasPin(this)
+
+        val root = LinearLayout(this)
+        root.orientation = LinearLayout.VERTICAL
+        root.gravity = Gravity.CENTER
+        root.setBackgroundColor(BG)
+        root.setPadding(dp(32), dp(32), dp(32), dp(32))
+
+        val logo = ImageView(this)
+        logo.setImageResource(R.mipmap.ic_launcher)
+        root.addView(logo, LinearLayout.LayoutParams(dp(96), dp(96)))
+
+        val name = tv(this, "मेरी तिजोरी", 26f, Color.WHITE)
+        name.typeface = Typeface.DEFAULT_BOLD
+        name.setPadding(0, dp(12), 0, dp(4))
+        root.addView(name)
+
+        msg = tv(this, if (first) "नया PIN बनाओ (कम से कम 4 अंक)" else "PIN डालो", 15f, SUB)
+        msg.gravity = Gravity.CENTER
+        root.addView(msg)
+
+        et = EditText(this)
+        et.inputType = InputType.TYPE_CLASS_NUMBER or InputType.TYPE_NUMBER_VARIATION_PASSWORD
+        et.gravity = Gravity.CENTER
+        et.textSize = 28f
+        et.setTextColor(Color.WHITE)
+        et.maxLines = 1
+        et.imeOptions = EditorInfo.IME_ACTION_DONE
+        et.setOnEditorActionListener { _, _, _ ->
+            submit()
+            true
+        }
+        val lp = LinearLayout.LayoutParams(dp(220), WRAP)
+        lp.topMargin = dp(24)
+        root.addView(et, lp)
+
+        val go = tv(this, "आगे बढ़ो", 16f, Color.WHITE)
+        go.gravity = Gravity.CENTER
+        go.setBackgroundColor(ACC)
+        go.setPadding(dp(32), dp(12), dp(32), dp(12))
+        go.setOnClickListener { submit() }
+        val lp2 = LinearLayout.LayoutParams(WRAP, WRAP)
+        lp2.topMargin = dp(20)
+        root.addView(go, lp2)
+
+        setContentView(root)
+    }
+
+    private fun submit() {
+        val p = et.text.toString()
+        et.setText("")
+        if (System.currentTimeMillis() < lockedUntil) {
+            msg.text = "थोड़ा रुको, फिर कोशिश करो"
+            return
+        }
+        if (first) {
+            if (p.length < 4) {
+                msg.text = "PIN कम से कम 4 अंक का हो"
+                return
+            }
+            if (firstPin == null) {
+                firstPin = p
+                msg.text = "वही PIN फिर से डालो"
+                return
+            }
+            if (firstPin != p) {
+                firstPin = null
+                msg.text = "दोनों PIN अलग थे. नया PIN फिर से डालो"
+                return
+            }
+            Pin.setReal(this, p)
+            Pin.decoy = false
+            done()
+            return
+        }
+        val r = Pin.check(this, p)
+        if (r == 0) {
+            Pin.failCount++
+            Vault.logReal("गलत PIN डाला गया (बार: ${Pin.failCount})")
+            if (Pin.failCount >= 5) {
+                lockedUntil = System.currentTimeMillis() + 30_000
+                Pin.failCount = 0
+                msg.text = "5 बार गलत. 30 सेकंड रुको"
+            } else msg.text = "PIN गलत है"
+            return
+        }
+        Pin.failCount = 0
+        Pin.decoy = (r == 2)
+        done()
+    }
+
+    private fun done() {
+        Pin.unlocked = true
+        Pin.epoch++
+        Pin.touch()
+        finish()
+    }
+
+    @Deprecated("Deprecated in Java")
+    override fun onBackPressed() {
+        moveTaskToBack(true)
+    }
+}
+
+##### FILE: app/src/main/java/com/abc/myvault/MainActivity.kt #####
+package com.abc.myvault
+
+import android.app.AlertDialog
+import android.content.Intent
+import android.graphics.Color
+import android.graphics.Typeface
+import android.net.Uri
+import android.os.Bundle
+import android.provider.OpenableColumns
+import android.view.Gravity
+import android.view.View
+import android.widget.FrameLayout
+import android.widget.GridView
+import android.widget.LinearLayout
+import android.widget.PopupMenu
+import android.widget.ScrollView
+import android.widget.TextView
+import java.io.File
+
+class MainActivity : SecureActivity() {
+    private val folders = arrayOf(Vault.MEDIA, Vault.FILES, Vault.LOCKED, Vault.BIN1, Vault.BIN2)
+    private val names = arrayOf("फोटो-वीडियो", "फाइलें", "लॉक", "बिन 1", "बिन 2")
+    private var tab = 0
+    private var lockedOk = false
+    private var seenEpoch = -1
+    private var busy = false
+    private var items: List<File> = emptyList()
+    private var adapter: GridAdapter? = null
+    private val tabViews = ArrayList<TextView>()
+
+    private lateinit var title: TextView
+    private lateinit var plus: TextView
+    private lateinit var selBar: LinearLayout
+    private lateinit var selCount: TextView
+    private lateinit var btn1: TextView
+    private lateinit var btn2: TextView
+    private lateinit var grid: GridView
+    private lateinit var empty: TextView
+    private lateinit var permBox: LinearLayout
+
+    private fun chip(text: String, onClick: (View) -> Unit): TextView {
+        val t = tv(this, text, 14f, Color.WHITE)
+        t.setPadding(dp(12), dp(8), dp(12), dp(8))
+        t.setOnClickListener { onClick(it) }
+        return t
+    }
+
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+        val root = LinearLayout(this)
+        root.orientation = LinearLayout.VERTICAL
+        root.setBackgroundColor(BG)
+
+        // upar ki patti
+        val top = LinearLayout(this)
+        top.orientation = LinearLayout.HORIZONTAL
+        top.gravity = Gravity.CENTER_VERTICAL
+        top.setBackgroundColor(BAR)
+        top.setPadding(dp(16), dp(6), dp(4), dp(6))
+        title = tv(this, "", 18f, Color.WHITE)
+        title.typeface = Typeface.DEFAULT_BOLD
+        top.addView(title, LinearLayout.LayoutParams(0, WRAP, 1f))
+        plus = chip("＋") { showAddMenu(it) }
+        plus.textSize = 24f
+        plus.setTextColor(ACC)
+        top.addView(plus)
+        val dots = chip("⋮") { showMenu(it) }
+        dots.textSize = 24f
+        top.addView(dots)
+        root.addView(top, LinearLayout.LayoutParams(MATCH, WRAP))
+
+        // chunav ki patti
+        selBar = LinearLayout(this)
+        selBar.orientation = LinearLayout.HORIZONTAL
+        selBar.gravity = Gravity.CENTER_VERTICAL
+        selBar.setBackgroundColor(Color.parseColor("#263B66"))
+        selBar.visibility = View.GONE
+        selBar.addView(chip("✕") { clearSel() })
+        selCount = tv(this, "", 15f, Color.WHITE)
+        selBar.addView(selCount, LinearLayout.LayoutParams(0, WRAP, 1f))
+        selBar.addView(chip("सब") { selectAll() })
+        btn1 = chip("") { act1() }
+        btn2 = chip("") { act2() }
+        selBar.addView(btn1)
+        selBar.addView(btn2)
+        root.addView(selBar, LinearLayout.LayoutParams(MATCH, WRAP))
+
+        // beech ka hissa
+        val frame = FrameLayout(this)
+        grid = GridView(this)
+        grid.numColumns = 3
+        grid.stretchMode = GridView.STRETCH_COLUMN_WIDTH
+        grid.horizontalSpacing = dp(2)
+        grid.verticalSpacing = dp(2)
+        grid.setBackgroundColor(BG)
+        grid.setOnItemClickListener { _, _, p, _ ->
+            val a = adapter
+            if (a != null) {
+                if (a.selected.isNotEmpty()) toggle(p) else openItem(p)
+            }
+        }
+        grid.setOnItemLongClickListener { _, _, p, _ ->
+            toggle(p)
+            true
+        }
+        frame.addView(grid, FrameLayout.LayoutParams(MATCH, MATCH))
+
+        empty = tv(this, "", 15f, SUB)
+        empty.gravity = Gravity.CENTER
+        empty.setPadding(dp(32), dp(32), dp(32), dp(32))
+        empty.visibility = View.GONE
+        frame.addView(empty, FrameLayout.LayoutParams(MATCH, MATCH))
+
+        permBox = LinearLayout(this)
+        permBox.orientation = LinearLayout.VERTICAL
+        permBox.gravity = Gravity.CENTER
+        permBox.setPadding(dp(32), dp(32), dp(32), dp(32))
+        permBox.visibility = View.GONE
+        val pt = tv(this, "ऐप को फोन की स्टोरेज की 'सभी फाइलों का एक्सेस' चाहिए, ताकि फाइलें सुरक्षित फोल्डर में रखी जा सकें और ऐप हटाने पर भी बची रहें.", 15f, Color.WHITE)
+        pt.gravity = Gravity.CENTER
+        permBox.addView(pt)
+        val pb = chip("इजाज़त दो") { Access.request(this) }
+        pb.setBackgroundColor(ACC)
+        pb.gravity = Gravity.CENTER
+        val pbl = LinearLayout.LayoutParams(WRAP, WRAP)
+        pbl.topMargin = dp(20)
+        permBox.addView(pb, pbl)
+        frame.addView(permBox, FrameLayout.LayoutParams(MATCH, MATCH))
+        root.addView(frame, LinearLayout.LayoutParams(MATCH, 0, 1f))
+
+        // neeche ke tab
+        val tabs = LinearLayout(this)
+        tabs.orientation = LinearLayout.HORIZONTAL
+        tabs.setBackgroundColor(BAR)
+        for (i in names.indices) {
+            val t = tv(this, names[i], 13f, SUB)
+            t.gravity = Gravity.CENTER
+            t.setPadding(0, dp(14), 0, dp(14))
+            t.setOnClickListener { selectTab(i) }
+            tabs.addView(t, LinearLayout.LayoutParams(0, WRAP, 1f))
+            tabViews.add(t)
+        }
+        root.addView(tabs, LinearLayout.LayoutParams(MATCH, WRAP))
+        setContentView(root)
+        updateTabs()
+    }
+
+    override fun onResume() {
+        super.onResume()
+        if (!Pin.sessionValid()) return
+        if (seenEpoch != Pin.epoch) {
+            seenEpoch = Pin.epoch
+            lockedOk = false
+        }
+        load(true)
+    }
+
+    private fun updateTabs() {
+        for (i in tabViews.indices) {
+            tabViews[i].setTextColor(if (i == tab) ACC else SUB)
+            tabViews[i].typeface = if (i == tab) Typeface.DEFAULT_BOLD else Typeface.DEFAULT
+        }
+    }
+
+    private fun selectTab(i: Int) {
+        if (i == tab) return
+        if (tab == 2) lockedOk = false
+        tab = i
+        updateTabs()
+        load(false)
+    }
+
+    private fun load(keep: Boolean) {
+        if (!Access.has(this)) {
+            permBox.visibility = View.VISIBLE
+            grid.visibility = View.GONE
+            empty.visibility = View.GONE
+            selBar.visibility = View.GONE
+            return
+        }
+        permBox.visibility = View.GONE
+        grid.visibility = View.VISIBLE
+        if (tab == 2 && !lockedOk && !Pin.decoy) {
+            grid.adapter = null
+            adapter = null
+            items = emptyList()
+            empty.visibility = View.GONE
+            title.text = names[tab]
+            plus.visibility = View.GONE
+            selBar.visibility = View.GONE
+            askPin(this, "लॉक्ड फोल्डर खोलने के लिए PIN डालो", false, { selectTab(0) }) {
+                lockedOk = true
+                load(false)
+            }
+            return
+        }
+        val pos = if (keep) grid.firstVisiblePosition else 0
+        items = Vault.list(this, folders[tab])
+        adapter = GridAdapter(this, items, tab >= 3)
+        grid.adapter = adapter
+        if (keep && pos in 1 until items.size) grid.setSelection(pos)
+        empty.visibility = if (items.isEmpty()) View.VISIBLE else View.GONE
+        empty.text = when (tab) {
+            0 -> "अभी कुछ नहीं है.\nऊपर ＋ दबाकर फोन की गैलरी से फोटो-वीडियो मूव करो."
+            1 -> "ऊपर ＋ दबाकर PDF और दूसरी फाइलें जोड़ो."
+            2 -> "लॉक की हुई कोई चीज़ नहीं है.\nफोटो-वीडियो या फाइलें दबाकर रखो और 🔒 लॉक चुनो."
+            else -> "बिन खाली है."
+        }
+        title.text = names[tab] + "  (" + items.size + ")"
+        plus.visibility = if (tab <= 1) View.VISIBLE else View.GONE
+        updateSel()
+    }
+
+    // ---------- chunav ----------
+    private fun toggle(p: Int) {
+        val a = adapter ?: return
+        val k = items[p].absolutePath
+        if (!a.selected.remove(k)) a.selected.add(k)
+        a.notifyDataSetChanged()
+        updateSel()
+    }
+
+    private fun selectAll() {
+        val a = adapter ?: return
+        if (a.selected.size == items.size) a.selected.clear() else items.forEach { a.selected.add(it.absolutePath) }
+        a.notifyDataSetChanged()
+        updateSel()
+    }
+
+    private fun clearSel() {
+        adapter?.selected?.clear()
+        adapter?.notifyDataSetChanged()
+        updateSel()
+    }
+
+    private fun selected(): List<File> {
+        val a = adapter ?: return emptyList()
+        return items.filter { a.selected.contains(it.absolutePath) }
+    }
+
+    private fun updateSel() {
+        val n = adapter?.selected?.size ?: 0
+        selBar.visibility = if (n > 0) View.VISIBLE else View.GONE
+        selCount.text = "$n चुनी"
+        when (tab) {
+            0, 1 -> {
+                btn1.text = "🔒 लॉक"
+                btn2.text = "🗑 डिलीट"
+            }
+            2 -> {
+                btn1.text = "🔓 अनलॉक"
+                btn2.text = "🗑 डिलीट"
+            }
+            3 -> {
+                btn1.text = "↩ वापस"
+                btn2.text = "🗑 बिन 2 में"
+            }
+            else -> {
+                btn1.text = "↩ वापस"
+                btn2.text = "❌ हमेशा के लिए"
+            }
+        }
+    }
+
+    override fun onBackPressed() {
+        if (adapter?.selected?.isNotEmpty() == true) clearSel() else super.onBackPressed()
+    }
+
+    // ---------- kaam ----------
+    private fun op(s: List<File>, doneMsg: String, work: (List<File>) -> Int) {
+        if (busy) return
+        busy = true
+        Thread {
+            val n = try {
+                work(s)
+            } catch (e: Exception) {
+                -1
+            }
+            runOnUiThread {
+                busy = false
+                load(true)
+                toast(this, if (n < 0) "कुछ गड़बड़ हुई" else "$n/${s.size} $doneMsg")
+            }
+        }.start()
+    }
+
+    private fun confirm(msg: String, yes: () -> Unit) {
+        AlertDialog.Builder(this).setMessage(msg)
+            .setPositiveButton("हाँ") { _, _ -> yes() }
+            .setNegativeButton("नहीं", null).show()
+    }
+
+    private fun act1() {
+        val s = selected()
+        if (s.isEmpty()) return
+        when (tab) {
+            0, 1 -> op(s, "लॉक हो गईं") { Vault.lock(this, it) }
+            2 -> op(s, "अनलॉक हो गईं") { Vault.unlock(this, it) }
+            else -> op(s, "वापस आ गईं") { Vault.restore(this, it) }
+        }
+    }
+
+    private fun act2() {
+        val s = selected()
+        if (s.isEmpty()) return
+        when (tab) {
+            0, 1, 2 -> confirm("${s.size} चीज़ें बिन 1 में जाएँगी.\n(वहाँ से वापस ला सकते हो)") {
+                op(s, "बिन 1 में गईं") { Vault.toBin1(this, it) }
+            }
+            3 -> confirm("${s.size} चीज़ें बिन 2 में भेजूँ?\n(वहाँ से भी वापस ला सकते हो)") {
+                op(s, "बिन 2 में गईं") { Vault.toBin2(this, it) }
+            }
+            else -> askPin(this, "ये ${s.size} चीज़ें हमेशा के लिए हट जाएँगी और कभी वापस नहीं आएँगी.\nपक्का करने के लिए PIN डालो:") {
+                op(s, "हमेशा के लिए हटीं") { Vault.deleteForever(this, it) }
+            }
+        }
+    }
+
+    private fun openItem(p: Int) {
+        val f = items[p]
+        if (Vault.kind(f) == 2) {
+            if (f.extension.equals("pdf", true)) startActivity(Intent(this, PdfActivity::class.java).putExtra("p", f.absolutePath))
+            else Opener.external(this, f)
+        } else {
+            val media = items.filter { Vault.kind(it) < 2 }
+            Viewer.files = media
+            startActivity(Intent(this, ViewerActivity::class.java).putExtra("i", media.indexOf(f)))
+        }
+    }
+
+    // ---------- menu ----------
+    private fun showAddMenu(anchor: View) {
+        val m = PopupMenu(this, anchor)
+        m.menu.add(0, 1, 0, "फोन की गैलरी से फोटो-वीडियो मूव करो")
+        m.menu.add(0, 2, 1, "फाइलें चुनकर जोड़ो (PDF वगैरह, कॉपी)")
+        m.setOnMenuItemClickListener {
+            if (it.itemId == 1) startActivity(Intent(this, ImportActivity::class.java))
+            else {
+                val i = Intent(Intent.ACTION_OPEN_DOCUMENT)
+                i.addCategory(Intent.CATEGORY_OPENABLE)
+                i.type = "*/*"
+                i.putExtra(Intent.EXTRA_ALLOW_MULTIPLE, true)
+                startActivityForResult(i, 12)
+            }
+            true
+        }
+        m.show()
+    }
+
+    private fun showMenu(anchor: View) {
+        val m = PopupMenu(this, anchor)
+        if (!Pin.decoy) {
+            m.menu.add(0, 1, 0, "PIN बदलो")
+            m.menu.add(0, 2, 1, if (Pin.hasFake(this)) "नकली PIN हटाओ" else "नकली PIN सेट करो")
+            m.menu.add(0, 3, 2, "बैकअप करो")
+        }
+        m.menu.add(0, 4, 3, "गतिविधि लॉग देखो")
+        m.menu.add(0, 5, 4, "स्क्रीनशॉट ब्लॉक: " + if (Pin.secure(this)) "चालू" else "बंद")
+        m.menu.add(0, 6, 5, "अभी लॉक करो")
+        m.setOnMenuItemClickListener {
+            when (it.itemId) {
+                1 -> askPin(this, "पुराना PIN डालो", true) {
+                    newPinDialog(this, "नया PIN") { p ->
+                        if (Pin.check(this, p) == 2) toast(this, "यह नकली PIN जैसा है, दूसरा रखो")
+                        else {
+                            Pin.setReal(this, p)
+                            toast(this, "PIN बदल गया")
+                        }
+                    }
+                }
+                2 -> if (Pin.hasFake(this)) askPin(this, "असली PIN डालो", true) {
+                    Pin.clearFake(this)
+                    toast(this, "नकली PIN हट गया")
+                } else newPinDialog(this, "नकली PIN बनाओ") { p ->
+                    if (Pin.check(this, p) == 1) toast(this, "असली PIN से अलग रखो")
+                    else {
+                        Pin.setFake(this, p)
+                        toast(this, "नकली PIN सेट. इसे डालने पर खाली तिजोरी खुलेगी")
+                    }
+                }
+                3 -> startActivityForResult(Intent(Intent.ACTION_OPEN_DOCUMENT_TREE), 11)
+                4 -> showLog()
+                5 -> {
+                    Pin.setSecure(this, !Pin.secure(this))
+                    applySecure()
+                    toast(this, "स्क्रीनशॉट ब्लॉक: " + if (Pin.secure(this)) "चालू" else "बंद")
+                }
+                6 -> {
+                    Pin.lockNow()
+                    startActivity(Intent(this, LockActivity::class.java))
+                }
+            }
+            true
+        }
+        m.show()
+    }
+
+    private fun showLog() {
+        val t = tv(this, Vault.readLog(this), 12f, Color.WHITE)
+        t.setPadding(dp(20), dp(12), dp(20), dp(12))
+        val sv = ScrollView(this)
+        sv.addView(t)
+        AlertDialog.Builder(this).setTitle("गतिविधि लॉग (नया ऊपर)").setView(sv).setPositiveButton("ठीक है", null).show()
+    }
+
+    // ---------- file jodna / backup ----------
+    @Deprecated("Deprecated in Java")
+    override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
+        super.onActivityResult(requestCode, resultCode, data)
+        if (resultCode != RESULT_OK || data == null) return
+        if (requestCode == 12) {
+            val uris = ArrayList<Uri>()
+            val cd = data.clipData
+            if (cd != null) {
+                for (i in 0 until cd.itemCount) uris.add(cd.getItemAt(i).uri)
+            } else data.data?.let { uris.add(it) }
+            importUris(uris)
+        } else if (requestCode == 11) {
+            data.data?.let { runBackup(it) }
+        }
+    }
+
+    private fun importUris(uris: List<Uri>) {
+        if (uris.isEmpty()) return
+        val p = Progress(this, "फाइलें जोड़ रहा हूँ")
+        p.show()
+        Thread {
+            var ok = 0
+            for ((idx, u) in uris.withIndex()) {
+                p.set("${idx + 1}/${uris.size}")
+                var dest: File? = null
+                try {
+                    var name = "file_" + System.currentTimeMillis()
+                    var size = -1L
+                    contentResolver.query(u, null, null, null, null)?.use { c ->
+                        if (c.moveToFirst()) {
+                            val ni = c.getColumnIndex(OpenableColumns.DISPLAY_NAME)
+                            val si = c.getColumnIndex(OpenableColumns.SIZE)
+                            if (ni >= 0) name = c.getString(ni) ?: name
+                            if (si >= 0 && !c.isNull(si)) size = c.getLong(si)
+                        }
+                    }
+                    val folder = if (Vault.kind(File(name)) < 2) Vault.MEDIA else Vault.FILES
+                    val d = Vault.unique(Vault.dir(this, folder), name)
+                    dest = d
+                    var n = 0L
+                    contentResolver.openInputStream(u)!!.use { ins -> d.outputStream().use { o -> n = ins.copyTo(o, 256 * 1024) } }
+                    if (size >= 0 && n != size) {
+                        d.delete()
+                    } else {
+                        ok++
+                        Vault.log(this, "जोड़ा: ${d.name}")
+                    }
+                } catch (e: Exception) {
+                    try {
+                        dest?.delete()
+                    } catch (x: Exception) {
+                    }
+                }
+            }
+            p.close()
+            runOnUiThread {
+                load(true)
+                toast(this, "$ok/${uris.size} फाइलें जुड़ीं. (मूल फाइल अपनी जगह रहेगी, चाहो तो खुद हटा देना)")
+            }
+        }.start()
+    }
+
+    private fun runBackup(tree: Uri) {
+        val p = Progress(this, "बैकअप हो रहा है")
+        p.show()
+        Thread {
+            val r = try {
+                Backup.run(this, tree) { p.set(it) }
+            } catch (e: Exception) {
+                intArrayOf(0, 0, -1)
+            }
+            p.close()
+            runOnUiThread {
+                AlertDialog.Builder(this).setTitle("बैकअप पूरा")
+                    .setMessage("नई कॉपी: ${r[0]}\nपहले से थीं (छोड़ दीं): ${r[1]}\nफेल: ${r[2]}\n\nध्यान: लॉक्ड फाइलें बैकअप में बिना पासवर्ड के रहेंगी, इसलिए बैकअप ड्राइव सँभालकर रखना.")
+                    .setPositiveButton("ठीक है", null).show()
+            }
+        }.start()
+    }
+}
+
+##### FILE: app/src/main/java/com/abc/myvault/PdfActivity.kt #####
+package com.abc.myvault
+
+import android.graphics.Bitmap
+import android.graphics.Color
+import android.graphics.drawable.ColorDrawable
+import android.graphics.pdf.PdfRenderer
+import android.os.Bundle
+import android.os.ParcelFileDescriptor
+import android.util.LruCache
+import android.view.Gravity
+import android.view.View
+import android.view.ViewGroup
+import android.widget.AbsListView
+import android.widget.BaseAdapter
+import android.widget.ImageView
+import android.widget.LinearLayout
+import android.widget.ListView
+import java.io.File
+
+class PdfActivity : SecureActivity() {
+    private var renderer: PdfRenderer? = null
+    private var fd: ParcelFileDescriptor? = null
+    private val cache = LruCache<Int, Bitmap>(6)
+
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+        val path = intent.getStringExtra("p")
+        if (path == null) {
+            finish()
+            return
+        }
+        val f = File(path)
+        try {
+            fd = ParcelFileDescriptor.open(f, ParcelFileDescriptor.MODE_READ_ONLY)
+            renderer = PdfRenderer(fd!!)
+        } catch (e: Exception) {
+            toast(this, "यह PDF यहाँ नहीं खुली (शायद पासवर्ड वाली है). दूसरे ऐप से खोल रहा हूँ")
+            Opener.external(this, f)
+            finish()
+            return
+        }
+        val r = renderer!!
+        val root = LinearLayout(this)
+        root.orientation = LinearLayout.VERTICAL
+        root.setBackgroundColor(BG)
+
+        val top = LinearLayout(this)
+        top.orientation = LinearLayout.HORIZONTAL
+        top.gravity = Gravity.CENTER_VERTICAL
+        top.setBackgroundColor(BAR)
+        val back = tv(this, "←", 24f, Color.WHITE)
+        back.setPadding(dp(14), dp(10), dp(14), dp(10))
+        back.setOnClickListener { finish() }
+        top.addView(back)
+        val nm = tv(this, Vault.displayName(f), 14f, Color.WHITE)
+        nm.maxLines = 1
+        top.addView(nm, LinearLayout.LayoutParams(0, WRAP, 1f))
+        val ext = tv(this, "↗ बाहर खोलो", 13f, ACC)
+        ext.setPadding(dp(12), dp(10), dp(12), dp(10))
+        ext.setOnClickListener { Opener.external(this, f) }
+        top.addView(ext)
+        root.addView(top, LinearLayout.LayoutParams(MATCH, WRAP))
+
+        val lv = ListView(this)
+        lv.divider = ColorDrawable(Color.parseColor("#444444"))
+        lv.dividerHeight = dp(2)
+        lv.adapter = object : BaseAdapter() {
+            override fun getCount() = r.pageCount
+            override fun getItem(p: Int): Any = p
+            override fun getItemId(p: Int) = p.toLong()
+            override fun getView(p: Int, cv: View?, parent: ViewGroup?): View {
+                val iv = (cv as? ImageView) ?: ImageView(this@PdfActivity).apply {
+                    adjustViewBounds = true
+                    scaleType = ImageView.ScaleType.FIT_CENTER
+                    layoutParams = AbsListView.LayoutParams(MATCH, WRAP)
+                }
+                var bm = cache.get(p)
+                if (bm == null) {
+                    bm = render(r, p)
+                    cache.put(p, bm)
+                }
+                iv.setImageBitmap(bm)
+                return iv
+            }
+        }
+        root.addView(lv, LinearLayout.LayoutParams(MATCH, 0, 1f))
+        setContentView(root)
+    }
+
+    private fun render(r: PdfRenderer, p: Int): Bitmap {
+        val page = r.openPage(p)
+        val w = resources.displayMetrics.widthPixels
+        val h = (w * page.height.toFloat() / page.width).toInt().coerceAtLeast(1)
+        val bm = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
+        bm.eraseColor(Color.WHITE)
+        page.render(bm, null, null, PdfRenderer.Page.RENDER_MODE_FOR_DISPLAY)
+        page.close()
+        return bm
+    }
+
+    override fun onDestroy() {
+        super.onDestroy()
+        try {
+            renderer?.close()
+            fd?.close()
+        } catch (e: Exception) {
+        }
+    }
+}
+
+##### FILE: app/src/main/java/com/abc/myvault/Pin.kt #####
+package com.abc.myvault
+
+import android.content.Context
+import java.security.MessageDigest
+import java.security.SecureRandom
+
+object Pin {
+    @Volatile var unlocked = false
+    @Volatile var decoy = false
+    @Volatile var lastActive = 0L
+    @Volatile var epoch = 0
+    @Volatile var failCount = 0
+
+    private fun sp(c: Context) = c.getSharedPreferences("vault_prefs", Context.MODE_PRIVATE)
+
+    private fun hash(salt: String, pin: String): String {
+        val d = MessageDigest.getInstance("SHA-256").digest((salt + ":" + pin).toByteArray())
+        return d.joinToString("") { "%02x".format(it) }
+    }
+
+    fun hasPin(c: Context) = sp(c).contains("real_h")
+    fun hasFake(c: Context) = sp(c).contains("fake_h")
+
+    private fun store(c: Context, key: String, pin: String) {
+        val b = ByteArray(8)
+        SecureRandom().nextBytes(b)
+        val salt = b.joinToString("") { "%02x".format(it) }
+        sp(c).edit().putString(key + "_s", salt).putString(key + "_h", hash(salt, pin)).apply()
+    }
+
+    private fun matches(c: Context, key: String, pin: String): Boolean {
+        val s = sp(c).getString(key + "_s", null) ?: return false
+        val h = sp(c).getString(key + "_h", null) ?: return false
+        return hash(s, pin) == h
+    }
+
+    fun setReal(c: Context, pin: String) = store(c, "real", pin)
+    fun setFake(c: Context, pin: String) = store(c, "fake", pin)
+    fun clearFake(c: Context) {
+        sp(c).edit().remove("fake_s").remove("fake_h").apply()
+    }
+
+    /** 0 = galat, 1 = asli PIN, 2 = nakli PIN */
+    fun check(c: Context, pin: String): Int =
+        if (matches(c, "real", pin)) 1 else if (matches(c, "fake", pin)) 2 else 0
+
+    fun secure(c: Context): Boolean = sp(c).getBoolean("secure", true)
+    fun setSecure(c: Context, v: Boolean) {
+        sp(c).edit().putBoolean("secure", v).apply()
+    }
+
+    fun touch() {
+        lastActive = System.currentTimeMillis()
+    }
+
+    fun sessionValid(): Boolean = unlocked && System.currentTimeMillis() - lastActive < 60_000
+
+    fun lockNow() {
+        unlocked = false
+    }
+}
+
+##### FILE: app/src/main/java/com/abc/myvault/UI.kt #####
+package com.abc.myvault
+
+import android.Manifest
+import android.app.Activity
+import android.app.AlertDialog
+import android.content.Context
+import android.content.Intent
+import android.content.pm.PackageManager
+import android.graphics.Bitmap
+import android.graphics.BitmapFactory
+import android.graphics.Color
+import android.graphics.Matrix
+import android.graphics.Typeface
+import android.graphics.pdf.PdfRenderer
+import android.media.ExifInterface
+import android.media.MediaMetadataRetriever
+import android.net.Uri
+import android.os.Build
+import android.os.Bundle
+import android.os.Environment
+import android.os.Handler
+import android.os.Looper
+import android.os.ParcelFileDescriptor
+import android.provider.Settings
+import android.text.InputType
+import android.text.TextUtils
+import android.util.LruCache
+import android.view.Gravity
+import android.view.View
+import android.view.ViewGroup
+import android.view.WindowManager
+import android.webkit.MimeTypeMap
+import android.widget.BaseAdapter
+import android.widget.EditText
+import android.widget.FrameLayout
+import android.widget.ImageView
+import android.widget.LinearLayout
+import android.widget.TextView
+import android.widget.Toast
+import androidx.core.content.FileProvider
+import java.io.File
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
+import java.util.concurrent.Executors
+
+const val MATCH = ViewGroup.LayoutParams.MATCH_PARENT
+const val WRAP = ViewGroup.LayoutParams.WRAP_CONTENT
+val BG = Color.parseColor("#121212")
+val BAR = Color.parseColor("#1E1E1E")
+val ACC = Color.parseColor("#4F8CFF")
+val SUB = Color.parseColor("#A0A0A0")
+
+fun Context.dp(v: Int): Int = (v * resources.displayMetrics.density + 0.5f).toInt()
+
+fun toast(c: Context, s: String) {
+    Toast.makeText(c, s, Toast.LENGTH_LONG).show()
+}
+
+fun tv(c: Context, text: String, size: Float, color: Int): TextView {
+    val t = TextView(c)
+    t.text = text
+    t.textSize = size
+    t.setTextColor(color)
+    return t
+}
+
+/** Har screen (LockActivity ko chhodkar) ye base use karti hai: PIN session + screenshot block */
+open class SecureActivity : Activity() {
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+        applySecure()
+    }
+
+    protected fun applySecure() {
+        if (Pin.secure(this)) window.setFlags(WindowManager.LayoutParams.FLAG_SECURE, WindowManager.LayoutParams.FLAG_SECURE)
+        else window.clearFlags(WindowManager.LayoutParams.FLAG_SECURE)
+    }
+
+    override fun onResume() {
+        super.onResume()
+        if (!Pin.sessionValid()) {
+            Pin.unlocked = false
+            startActivity(Intent(this, LockActivity::class.java))
+        } else {
+            Pin.touch()
+            applySecure()
+        }
+    }
+
+    override fun onPause() {
+        super.onPause()
+        if (Pin.unlocked) Pin.touch()
+    }
+}
+
+object Access {
+    fun has(c: Context): Boolean =
+        if (Build.VERSION.SDK_INT >= 30) Environment.isExternalStorageManager()
+        else c.checkSelfPermission(Manifest.permission.WRITE_EXTERNAL_STORAGE) == PackageManager.PERMISSION_GRANTED
+
+    fun request(a: Activity) {
+        if (Build.VERSION.SDK_INT >= 30) {
+            try {
+                a.startActivity(Intent(Settings.ACTION_MANAGE_APP_ALL_FILES_ACCESS_PERMISSION, Uri.parse("package:" + a.packageName)))
+            } catch (e: Exception) {
+                a.startActivity(Intent(Settings.ACTION_MANAGE_ALL_FILES_ACCESS_PERMISSION))
+            }
+        } else {
+            a.requestPermissions(arrayOf(Manifest.permission.READ_EXTERNAL_STORAGE, Manifest.permission.WRITE_EXTERNAL_STORAGE), 1)
+        }
+    }
+}
+
+object Viewer {
+    var files: List<File> = emptyList()
+}
+
+object Opener {
+    fun external(c: Context, f: File) {
+        try {
+            val uri = FileProvider.getUriForFile(c, c.packageName + ".fp", f)
+            val mime = MimeTypeMap.getSingleton().getMimeTypeFromExtension(f.extension.lowercase()) ?: "*/*"
+            val i = Intent(Intent.ACTION_VIEW)
+            i.setDataAndType(uri, mime)
+            i.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+            c.startActivity(i)
+        } catch (e: Exception) {
+            toast(c, "इस फाइल को खोलने वाला ऐप नहीं मिला")
+        }
+    }
+}
+
+class Progress(private val a: Activity, title: String) {
+    private val t = TextView(a)
+    private val d: AlertDialog
+
+    init {
+        t.textSize = 16f
+        t.setPadding(a.dp(24), a.dp(16), a.dp(24), a.dp(8))
+        d = AlertDialog.Builder(a).setTitle(title).setView(t).setCancelable(false).create()
+    }
+
+    fun show() {
+        d.show()
+    }
+
+    fun set(s: String) {
+        a.runOnUiThread { t.text = s }
+    }
+
+    fun close() {
+        a.runOnUiThread {
+            try {
+                d.dismiss()
+            } catch (e: Exception) {
+            }
+        }
+    }
+}
+
+fun pinField(a: Activity, hint: String): EditText {
+    val e = EditText(a)
+    e.inputType = InputType.TYPE_CLASS_NUMBER or InputType.TYPE_NUMBER_VARIATION_PASSWORD
+    e.hint = hint
+    return e
+}
+
+/** real = true ho to sirf ASLI PIN chalega */
+fun askPin(a: Activity, msg: String, real: Boolean = false, onCancel: () -> Unit = {}, onOk: () -> Unit) {
+    val et = pinField(a, "PIN")
+    val box = FrameLayout(a)
+    box.setPadding(a.dp(20), a.dp(8), a.dp(20), 0)
+    box.addView(et)
+    AlertDialog.Builder(a).setTitle("PIN").setMessage(msg).setView(box)
+        .setPositiveButton("ठीक है") { _, _ ->
+            val r = Pin.check(a, et.text.toString())
+            if (r != 0 && (!real || r == 1)) onOk() else {
+                toast(a, "PIN गलत है")
+                onCancel()
+            }
+        }
+        .setNegativeButton("रद्द") { _, _ -> onCancel() }
+        .setOnCancelListener { onCancel() }
+        .show()
+}
+
+fun newPinDialog(a: Activity, title: String, onSet: (String) -> Unit) {
+    val e1 = pinField(a, "नया PIN (कम से कम 4 अंक)")
+    val e2 = pinField(a, "वही PIN फिर से")
+    val box = LinearLayout(a)
+    box.orientation = LinearLayout.VERTICAL
+    box.setPadding(a.dp(20), a.dp(8), a.dp(20), 0)
+    box.addView(e1)
+    box.addView(e2)
+    AlertDialog.Builder(a).setTitle(title).setView(box)
+        .setPositiveButton("सेव") { _, _ ->
+            val p1 = e1.text.toString()
+            val p2 = e2.text.toString()
+            if (p1.length < 4) toast(a, "PIN कम से कम 4 अंक का हो")
+            else if (p1 != p2) toast(a, "दोनों PIN अलग हैं")
+            else onSet(p1)
+        }
+        .setNegativeButton("रद्द", null)
+        .show()
+}
+
+// ================= Thumbnails =================
+object Thumbs {
+    private val cache = object : LruCache<String, Bitmap>(((Runtime.getRuntime().maxMemory() / 1024) / 8).toInt()) {
+        override fun sizeOf(key: String, value: Bitmap): Int = value.byteCount / 1024
+    }
+    private val pool = Executors.newFixedThreadPool(3)
+    private val ui = Handler(Looper.getMainLooper())
+
+    fun load(f: File, size: Int, iv: ImageView) {
+        val key = f.absolutePath + "|" + f.lastModified()
+        iv.tag = key
+        val c = cache.get(key)
+        if (c != null) {
+            iv.setImageBitmap(c)
+            return
+        }
+        iv.setImageDrawable(null)
+        pool.execute {
+            if (iv.tag != key) return@execute
+            val bm = make(f, size)
+            if (bm != null) {
+                cache.put(key, bm)
+                ui.post { if (iv.tag == key) iv.setImageBitmap(bm) }
+            }
+        }
+    }
+
+    private fun make(f: File, size: Int): Bitmap? = try {
+        when (Vault.kind(f)) {
+            0 -> decode(f.path, size, true)
+            1 -> video(f)
+            else -> if (f.extension.equals("pdf", true)) pdf(f, size) else null
+        }
+    } catch (e: Throwable) {
+        null
+    }
+
+    /** thumb=true: chhoti side kam se kam `limit`; thumb=false: badi side zyada se zyada `limit` */
+    fun decode(path: String, limit: Int, thumb: Boolean): Bitmap? {
+        val o = BitmapFactory.Options()
+        o.inJustDecodeBounds = true
+        BitmapFactory.decodeFile(path, o)
+        if (o.outWidth <= 0 || o.outHeight <= 0) return null
+        var s = 1
+        if (thumb) {
+            while (o.outWidth / (s * 2) >= limit && o.outHeight / (s * 2) >= limit) s *= 2
+        } else {
+            while (Math.max(o.outWidth, o.outHeight) / s > limit) s *= 2
+        }
+        val o2 = BitmapFactory.Options()
+        o2.inSampleSize = s
+        var bm = BitmapFactory.decodeFile(path, o2) ?: return null
+        val deg = try {
+            when (ExifInterface(path).getAttributeInt(ExifInterface.TAG_ORIENTATION, 1)) {
+                6 -> 90
+                3 -> 180
+                8 -> 270
+                else -> 0
+            }
+        } catch (e: Exception) {
+            0
+        }
+        if (deg != 0) {
+            val m = Matrix()
+            m.postRotate(deg.toFloat())
+            bm = Bitmap.createBitmap(bm, 0, 0, bm.width, bm.height, m, true)
+        }
+        return bm
+    }
+
+    private fun video(f: File): Bitmap? {
+        val r = MediaMetadataRetriever()
+        try {
+            r.setDataSource(f.path)
+            val fr = r.getFrameAtTime(1_000_000, MediaMetadataRetriever.OPTION_CLOSEST_SYNC) ?: r.getFrameAtTime(0) ?: return null
+            val mx = Math.max(fr.width, fr.height)
+            if (mx <= 480) return fr
+            val sc = 480f / mx
+            val out = Bitmap.createScaledBitmap(fr, (fr.width * sc).toInt(), (fr.height * sc).toInt(), true)
+            if (out !== fr) fr.recycle()
+            return out
+        } finally {
+            try {
+                r.release()
+            } catch (e: Exception) {
+            }
+        }
+    }
+
+    private fun pdf(f: File, size: Int): Bitmap? {
+        val fd = ParcelFileDescriptor.open(f, ParcelFileDescriptor.MODE_READ_ONLY)
+        val r = PdfRenderer(fd)
+        try {
+            val p = r.openPage(0)
+            val h = (size * p.height.toFloat() / p.width).toInt().coerceAtLeast(1)
+            val bm = Bitmap.createBitmap(size, h, Bitmap.Config.ARGB_8888)
+            bm.eraseColor(Color.WHITE)
+            p.render(bm, null, null, PdfRenderer.Page.RENDER_MODE_FOR_DISPLAY)
+            p.close()
+            return bm
+        } finally {
+            r.close()
+            fd.close()
+        }
+    }
+}
+
+// ================= Grid =================
+class Cell(c: Context) : FrameLayout(c) {
+    private val img = ImageView(c)
+    private val label = TextView(c)
+    private val badge = TextView(c)
+    private val check = TextView(c)
+
+    init {
+        img.scaleType = ImageView.ScaleType.CENTER_CROP
+        img.setBackgroundColor(Color.parseColor("#2A2A2A"))
+        addView(img, LayoutParams(MATCH, MATCH))
+        label.gravity = Gravity.CENTER
+        label.textSize = 18f
+        label.setTextColor(Color.WHITE)
+        label.typeface = Typeface.DEFAULT_BOLD
+        addView(label, LayoutParams(MATCH, MATCH))
+        badge.textSize = 11f
+        badge.setTextColor(Color.WHITE)
+        badge.setBackgroundColor(Color.parseColor("#99000000"))
+        badge.setPadding(6, 2, 6, 2)
+        badge.maxLines = 2
+        badge.ellipsize = TextUtils.TruncateAt.END
+        addView(badge, LayoutParams(MATCH, WRAP, Gravity.BOTTOM))
+        check.text = "✓"
+        check.textSize = 18f
+        check.setTextColor(Color.WHITE)
+        check.setBackgroundColor(ACC)
+        check.setPadding(12, 2, 12, 2)
+        addView(check, LayoutParams(WRAP, WRAP, Gravity.TOP or Gravity.END))
+        setPadding(1, 1, 1, 1)
+    }
+
+    override fun onMeasure(w: Int, h: Int) {
+        super.onMeasure(w, w)
+    }
+
+    fun bind(f: File, bin: Boolean, sel: Boolean) {
+        val k = Vault.kind(f)
+        val isPdf = f.extension.equals("pdf", true)
+        if (k == 2 && !isPdf) {
+            img.tag = null
+            img.setImageDrawable(null)
+            label.text = f.extension.uppercase().ifEmpty { "FILE" }
+            label.visibility = View.VISIBLE
+        } else {
+            label.visibility = View.GONE
+            Thumbs.load(f, 320, img)
+        }
+        val parts = ArrayList<String>()
+        if (k == 1) parts.add("▶")
+        if (bin) parts.add(SimpleDateFormat("dd/MM HH:mm", Locale.getDefault()).format(Date(Vault.binTime(f))))
+        if (k == 2) parts.add(Vault.displayName(f))
+        if (parts.isEmpty()) badge.visibility = View.GONE
+        else {
+            badge.visibility = View.VISIBLE
+            badge.text = parts.joinToString("  ")
+        }
+        check.visibility = if (sel) View.VISIBLE else View.GONE
+        img.alpha = if (sel) 0.55f else 1f
+    }
+}
+
+class GridAdapter(private val ctx: Context, var items: List<File>, private val bin: Boolean) : BaseAdapter() {
+    val selected = LinkedHashSet<String>()
+    override fun getCount() = items.size
+    override fun getItem(p: Int): Any = items[p]
+    override fun getItemId(p: Int) = p.toLong()
+    override fun getView(p: Int, cv: View?, parent: ViewGroup?): View {
+        val v = (cv as? Cell) ?: Cell(ctx)
+        val f = items[p]
+        v.bind(f, bin, selected.contains(f.absolutePath))
+        return v
+    }
+}
+
+##### FILE: app/src/main/java/com/abc/myvault/Vault.kt #####
+package com.abc.myvault
+
+import android.content.Context
+import android.os.Environment
+import java.io.File
+import java.io.FileFilter
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
+
+object Vault {
+    const val MEDIA = "Media"
+    const val FILES = "Files"
+    const val LOCKED = "Locked"
+    const val BIN1 = "Bin1"
+    const val BIN2 = "Bin2"
+
+    private val IMG = setOf("jpg", "jpeg", "png", "gif", "webp", "bmp", "heic", "heif")
+    private val VID = setOf("mp4", "mkv", "3gp", "webm", "mov", "avi", "m4v", "mpeg", "mpg")
+
+    /** 0 = photo, 1 = video, 2 = baaki files (PDF waghera) */
+    fun kind(f: File): Int {
+        val e = f.extension.lowercase()
+        return if (e in IMG) 0 else if (e in VID) 1 else 2
+    }
+
+    fun realRoot(): File = File(Environment.getExternalStorageDirectory(), ".MyVault")
+
+    fun root(ctx: Context): File {
+        val r = if (Pin.decoy) File(ctx.filesDir, "decoy") else realRoot()
+        r.mkdirs()
+        if (!Pin.decoy) {
+            val n = File(r, ".nomedia")
+            if (!n.exists()) {
+                try {
+                    n.createNewFile()
+                } catch (e: Exception) {
+                }
+            }
+        }
+        return r
+    }
+
+    fun dir(ctx: Context, name: String): File {
+        val d = File(root(ctx), name)
+        d.mkdirs()
+        return d
+    }
+
+    fun list(ctx: Context, folder: String): List<File> {
+        val fs = dir(ctx, folder).listFiles(FileFilter { it.isFile && !it.name.startsWith(".") }) ?: return emptyList()
+        return if (folder == BIN1 || folder == BIN2) fs.sortedByDescending { binTime(it) }
+        else fs.sortedByDescending { it.lastModified() }
+    }
+
+    fun unique(dir: File, name: String): File {
+        var f = File(dir, name)
+        if (!f.exists()) return f
+        val dot = name.lastIndexOf('.')
+        val base = if (dot > 0) name.substring(0, dot) else name
+        val ext = if (dot > 0) name.substring(dot) else ""
+        var i = 1
+        while (true) {
+            f = File(dir, "$base ($i)$ext")
+            if (!f.exists()) return f
+            i++
+        }
+    }
+
+    /** Pehle rename; na ho paye to copy + size check + tabhi purani hatao */
+    fun move(src: File, dest: File): Boolean {
+        if (src.renameTo(dest)) return true
+        return if (copyVerified(src, dest)) {
+            src.delete()
+            true
+        } else false
+    }
+
+    fun copyVerified(src: File, dest: File): Boolean {
+        return try {
+            src.inputStream().use { i -> dest.outputStream().use { o -> i.copyTo(o, 256 * 1024) } }
+            if (dest.length() == src.length()) {
+                dest.setLastModified(src.lastModified())
+                true
+            } else {
+                dest.delete()
+                false
+            }
+        } catch (e: Throwable) {
+            try {
+                dest.delete()
+            } catch (x: Exception) {
+            }
+            false
+        }
+    }
+
+    // ---------- bin ka naam: <code>~<samay>~<asli naam> ----------
+    fun codeOf(folder: String) = when (folder) {
+        FILES -> "F"
+        LOCKED -> "L"
+        else -> "M"
+    }
+
+    fun folderOf(code: String) = when (code) {
+        "F" -> FILES
+        "L" -> LOCKED
+        else -> MEDIA
+    }
+
+    fun binParts(f: File): Triple<String, Long, String> {
+        val p = f.name.split("~", limit = 3)
+        return if (p.size == 3 && p[1].toLongOrNull() != null) Triple(p[0], p[1].toLong(), p[2])
+        else Triple(if (kind(f) == 2) "F" else "M", f.lastModified(), f.name)
+    }
+
+    fun binTime(f: File): Long = binParts(f).second
+
+    fun displayName(f: File): String {
+        val parent = f.parentFile?.name
+        return if (parent == BIN1 || parent == BIN2) binParts(f).third else f.name
+    }
+
+    // ---------- kaam ----------
+    fun lock(ctx: Context, files: List<File>): Int {
+        var n = 0
+        for (f in files) {
+            val dest = unique(dir(ctx, LOCKED), f.name)
+            if (move(f, dest)) {
+                n++
+                log(ctx, "लॉक किया: ${f.name}")
+            }
+        }
+        return n
+    }
+
+    fun unlock(ctx: Context, files: List<File>): Int {
+        var n = 0
+        for (f in files) {
+            val back = if (kind(f) < 2) MEDIA else FILES
+            val dest = unique(dir(ctx, back), f.name)
+            if (move(f, dest)) {
+                n++
+                log(ctx, "अनलॉक किया: ${f.name}")
+            }
+        }
+        return n
+    }
+
+    fun toBin1(ctx: Context, files: List<File>): Int {
+        var n = 0
+        for (f in files) {
+            val code = codeOf(f.parentFile?.name ?: MEDIA)
+            val dest = unique(dir(ctx, BIN1), "$code~${System.currentTimeMillis()}~${f.name}")
+            if (move(f, dest)) {
+                n++
+                log(ctx, "बिन 1 में भेजा: ${f.name}")
+            }
+        }
+        return n
+    }
+
+    fun toBin2(ctx: Context, files: List<File>): Int {
+        var n = 0
+        for (f in files) {
+            val p = binParts(f)
+            val dest = unique(dir(ctx, BIN2), "${p.first}~${System.currentTimeMillis()}~${p.third}")
+            if (move(f, dest)) {
+                n++
+                log(ctx, "बिन 2 में भेजा: ${p.third}")
+            }
+        }
+        return n
+    }
+
+    fun restore(ctx: Context, files: List<File>): Int {
+        var n = 0
+        for (f in files) {
+            val p = binParts(f)
+            val dest = unique(dir(ctx, folderOf(p.first)), p.third)
+            if (move(f, dest)) {
+                n++
+                log(ctx, "वापस लाया: ${p.third}")
+            }
+        }
+        return n
+    }
+
+    /** Sirf Bin 2 ki file hi hamesha ke liye hat sakti hai */
+    fun deleteForever(ctx: Context, files: List<File>): Int {
+        var n = 0
+        for (f in files) {
+            if (f.parentFile?.name != BIN2) continue
+            val nm = binParts(f).third
+            if (f.delete()) {
+                n++
+                log(ctx, "हमेशा के लिए हटाया: $nm")
+            }
+        }
+        return n
+    }
+
+    // ---------- log ----------
+    private fun stamp() = SimpleDateFormat("dd/MM/yyyy HH:mm", Locale.getDefault()).format(Date())
+
+    fun log(ctx: Context, msg: String) {
+        try {
+            File(root(ctx), "log.txt").appendText(stamp() + "  " + msg + "\n")
+        } catch (e: Exception) {
+        }
+    }
+
+    fun logReal(msg: String) {
+        try {
+            val r = realRoot()
+            if (r.isDirectory) File(r, "log.txt").appendText(stamp() + "  " + msg + "\n")
+        } catch (e: Exception) {
+        }
+    }
+
+    fun readLog(ctx: Context): String {
+        return try {
+            val f = File(root(ctx), "log.txt")
+            if (!f.exists()) "अभी कुछ नहीं" else f.readLines().takeLast(100).reversed().joinToString("\n")
+        } catch (e: Exception) {
+            "लॉग पढ़ नहीं सका"
+        }
+    }
+}
+
+##### FILE: app/src/main/java/com/abc/myvault/ViewerActivity.kt #####
+package com.abc.myvault
+
+import android.content.Context
+import android.graphics.Color
+import android.graphics.Matrix
+import android.graphics.RectF
+import android.os.Bundle
+import android.view.GestureDetector
+import android.view.Gravity
+import android.view.MotionEvent
+import android.view.ScaleGestureDetector
+import android.widget.FrameLayout
+import android.widget.ImageView
+import android.widget.LinearLayout
+import android.widget.MediaController
+import android.widget.TextView
+import android.widget.VideoView
+import java.io.File
+
+class ViewerActivity : SecureActivity() {
+    private lateinit var frame: FrameLayout
+    private lateinit var info: TextView
+    private var idx = 0
+    private var video: VideoView? = null
+
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+        idx = intent.getIntExtra("i", 0)
+        if (Viewer.files.isEmpty()) {
+            finish()
+            return
+        }
+        if (idx !in Viewer.files.indices) idx = 0
+        val root = FrameLayout(this)
+        root.setBackgroundColor(Color.BLACK)
+        frame = FrameLayout(this)
+        root.addView(frame, FrameLayout.LayoutParams(MATCH, MATCH))
+
+        val top = LinearLayout(this)
+        top.orientation = LinearLayout.HORIZONTAL
+        top.gravity = Gravity.CENTER_VERTICAL
+        top.setBackgroundColor(Color.parseColor("#66000000"))
+        val back = tv(this, "←", 24f, Color.WHITE)
+        back.setPadding(dp(14), dp(8), dp(14), dp(8))
+        back.setOnClickListener { finish() }
+        top.addView(back)
+        info = tv(this, "", 14f, Color.WHITE)
+        info.maxLines = 1
+        top.addView(info, LinearLayout.LayoutParams(0, WRAP, 1f))
+        root.addView(top, FrameLayout.LayoutParams(MATCH, WRAP, Gravity.TOP))
+
+        val prev = tv(this, "‹", 40f, Color.WHITE)
+        prev.setBackgroundColor(Color.parseColor("#44000000"))
+        prev.setPadding(dp(12), dp(4), dp(12), dp(4))
+        prev.setOnClickListener { go(-1) }
+        root.addView(prev, FrameLayout.LayoutParams(WRAP, WRAP, Gravity.START or Gravity.CENTER_VERTICAL))
+        val next = tv(this, "›", 40f, Color.WHITE)
+        next.setBackgroundColor(Color.parseColor("#44000000"))
+        next.setPadding(dp(12), dp(4), dp(12), dp(4))
+        next.setOnClickListener { go(1) }
+        root.addView(next, FrameLayout.LayoutParams(WRAP, WRAP, Gravity.END or Gravity.CENTER_VERTICAL))
+
+        setContentView(root)
+        show()
+    }
+
+    private fun go(d: Int) {
+        val n = idx + d
+        if (n in Viewer.files.indices) {
+            idx = n
+            show()
+        }
+    }
+
+    private fun show() {
+        video?.stopPlayback()
+        video = null
+        frame.removeAllViews()
+        val f = Viewer.files[idx]
+        info.text = "${idx + 1}/${Viewer.files.size}   ${Vault.displayName(f)}"
+        if (Vault.kind(f) == 0) {
+            val z = ZoomView(this)
+            z.onSwipe = { go(it) }
+            frame.addView(z, FrameLayout.LayoutParams(MATCH, MATCH))
+            Thread {
+                val bm = try {
+                    Thumbs.decode(f.path, 2048, false)
+                } catch (e: Throwable) {
+                    null
+                }
+                runOnUiThread {
+                    if (Viewer.files.getOrNull(idx) == f) {
+                        if (bm != null) z.setImageBitmap(bm) else toast(this, "यह फोटो खुल नहीं सकी")
+                    }
+                }
+            }.start()
+        } else {
+            val v = VideoView(this)
+            val mc = MediaController(this)
+            mc.setAnchorView(v)
+            v.setMediaController(mc)
+            v.setVideoPath(f.path)
+            v.setOnPreparedListener { it.start() }
+            v.setOnErrorListener { _, _, _ ->
+                toast(this, "यह वीडियो चल नहीं सका")
+                true
+            }
+            frame.addView(v, FrameLayout.LayoutParams(MATCH, MATCH, Gravity.CENTER))
+            video = v
+        }
+    }
+
+    override fun onPause() {
+        super.onPause()
+        video?.pause()
+    }
+
+    override fun onDestroy() {
+        super.onDestroy()
+        video?.stopPlayback()
+    }
+}
+
+class ZoomView(c: Context) : ImageView(c) {
+    private val m = Matrix()
+    private var scale = 1f
+    private var minScale = 1f
+    var onSwipe: ((Int) -> Unit)? = null
+
+    private val sd = ScaleGestureDetector(c, object : ScaleGestureDetector.SimpleOnScaleGestureListener() {
+        override fun onScale(d: ScaleGestureDetector): Boolean {
+            val ns = (scale * d.scaleFactor).coerceIn(minScale, minScale * 6f)
+            val real = ns / scale
+            m.postScale(real, real, d.focusX, d.focusY)
+            scale = ns
+            fix()
+            imageMatrix = m
+            return true
+        }
+    })
+
+    private val gd = GestureDetector(c, object : GestureDetector.SimpleOnGestureListener() {
+        override fun onDoubleTap(e: MotionEvent): Boolean {
+            if (scale > minScale * 1.05f) fit() else {
+                val f = 2.5f
+                m.postScale(f, f, e.x, e.y)
+                scale *= f
+                fix()
+                imageMatrix = m
+            }
+            return true
+        }
+
+        override fun onScroll(e1: MotionEvent?, e2: MotionEvent, dx: Float, dy: Float): Boolean {
+            if (scale > minScale * 1.02f) {
+                m.postTranslate(-dx, -dy)
+                fix()
+                imageMatrix = m
+            }
+            return true
+        }
+
+        override fun onFling(e1: MotionEvent?, e2: MotionEvent, vx: Float, vy: Float): Boolean {
+            if (scale <= minScale * 1.02f && Math.abs(vx) > 1200 && Math.abs(vx) > Math.abs(vy)) {
+                onSwipe?.invoke(if (vx < 0) 1 else -1)
+            }
+            return true
+        }
+    })
+
+    init {
+        scaleType = ScaleType.MATRIX
+    }
+
+    override fun setImageBitmap(bm: android.graphics.Bitmap?) {
+        super.setImageBitmap(bm)
+        post { fit() }
+    }
+
+    override fun onSizeChanged(w: Int, h: Int, ow: Int, oh: Int) {
+        super.onSizeChanged(w, h, ow, oh)
+        fit()
+    }
+
+    private fun fit() {
+        val d = drawable ?: return
+        if (width == 0 || height == 0) return
+        val dw = d.intrinsicWidth.toFloat()
+        val dh = d.intrinsicHeight.toFloat()
+        if (dw <= 0f || dh <= 0f) return
+        val s = Math.min(width / dw, height / dh)
+        m.reset()
+        m.postScale(s, s)
+        m.postTranslate((width - dw * s) / 2f, (height - dh * s) / 2f)
+        scale = s
+        minScale = s
+        imageMatrix = m
+    }
+
+    private fun fix() {
+        val d = drawable ?: return
+        val r = RectF(0f, 0f, d.intrinsicWidth.toFloat(), d.intrinsicHeight.toFloat())
+        m.mapRect(r)
+        var dx = 0f
+        var dy = 0f
+        if (r.width() <= width) dx = (width - r.width()) / 2f - r.left
+        else if (r.left > 0) dx = -r.left
+        else if (r.right < width) dx = width - r.right
+        if (r.height() <= height) dy = (height - r.height()) / 2f - r.top
+        else if (r.top > 0) dy = -r.top
+        else if (r.bottom < height) dy = height - r.bottom
+        m.postTranslate(dx, dy)
+    }
+
+    override fun onTouchEvent(e: MotionEvent): Boolean {
+        sd.onTouchEvent(e)
+        if (!sd.isInProgress) gd.onTouchEvent(e)
+        return true
+    }
+}
+
+##### FILE: app/src/main/res/drawable/ic_fg.xml #####
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+    <!-- photo card -->
+    <path
+        android:fillColor="#FFFFFF"
+        android:pathData="M37,32 H67 A5,5 0 0 1 72,37 V57 A5,5 0 0 1 67,62 H37 A5,5 0 0 1 32,57 V37 A5,5 0 0 1 37,32 Z" />
+    <!-- sun -->
+    <path
+        android:fillColor="#FFC83D"
+        android:pathData="M38.5,41 a3.5,3.5 0 1,0 7,0 a3.5,3.5 0 1,0 -7,0 Z" />
+    <!-- mountains -->
+    <path
+        android:fillColor="#4F8CFF"
+        android:pathData="M32,57 L46,44 L54,52 L59,47 L72,57 A5,5 0 0 1 67,62 H37 A5,5 0 0 1 32,57 Z" />
+    <!-- lock shackle -->
+    <path
+        android:fillColor="#00000000"
+        android:strokeColor="#FFC83D"
+        android:strokeWidth="3.2"
+        android:pathData="M57,54 V49 A6,6 0 0 1 69,49 V54" />
+    <!-- lock body -->
+    <path
+        android:fillColor="#FFC83D"
+        android:strokeColor="#1A2B5F"
+        android:strokeWidth="1.5"
+        android:pathData="M55,54 H71 A3,3 0 0 1 74,57 V73 A3,3 0 0 1 71,76 H55 A3,3 0 0 1 52,73 V57 A3,3 0 0 1 55,54 Z" />
+    <!-- keyhole -->
+    <path
+        android:fillColor="#1A2B5F"
+        android:pathData="M60.6,63.5 a2.4,2.4 0 1,0 4.8,0 a2.4,2.4 0 1,0 -4.8,0 Z" />
+    <path
+        android:fillColor="#1A2B5F"
+        android:pathData="M62.2,64.5 H63.8 V69 H62.2 Z" />
+</vector>
+
+##### FILE: app/src/main/res/mipmap-anydpi-v26/ic_launcher.xml #####
+<?xml version="1.0" encoding="utf-8"?>
+<adaptive-icon xmlns:android="http://schemas.android.com/apk/res/android">
+    <background android:drawable="@color/ic_bg" />
+    <foreground android:drawable="@drawable/ic_fg" />
+</adaptive-icon>
+
+##### FILE: app/src/main/res/mipmap-anydpi-v26/ic_launcher_round.xml #####
+<?xml version="1.0" encoding="utf-8"?>
+<adaptive-icon xmlns:android="http://schemas.android.com/apk/res/android">
+    <background android:drawable="@color/ic_bg" />
+    <foreground android:drawable="@drawable/ic_fg" />
+</adaptive-icon>
+
+##### FILE: app/src/main/res/values/colors.xml #####
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <color name="ic_bg">#1A2B5F</color>
+</resources>
+
+##### FILE: app/src/main/res/values/strings.xml #####
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">मेरी तिजोरी</string>
+</resources>
+
+##### FILE: app/src/main/res/values/styles.xml #####
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <style name="AppTheme" parent="android:Theme.Material.NoActionBar">
+        <item name="android:windowBackground">#121212</item>
+        <item name="android:statusBarColor">#121212</item>
+        <item name="android:navigationBarColor">#1E1E1E</item>
+    </style>
+</resources>
+
+##### FILE: app/src/main/res/xml/file_paths.xml #####
+<?xml version="1.0" encoding="utf-8"?>
+<paths>
+    <root-path name="root" path="." />
+</paths>
+
+##### FILE: build.gradle #####
+plugins {
+    id 'com.android.application' version '8.2.2' apply false
+    id 'org.jetbrains.kotlin.android' version '1.9.22' apply false
+}
+
+##### FILE: gradle.properties #####
+org.gradle.jvmargs=-Xmx3g -Dfile.encoding=UTF-8
+android.useAndroidX=true
+kotlin.code.style=official
+
+##### FILE: settings.gradle #####
+pluginManagement {
+    repositories {
+        google()
+        mavenCentral()
+        gradlePluginPortal()
+    }
+}
+dependencyResolutionManagement {
+    repositoriesMode.set(RepositoriesMode.FAIL_ON_PROJECT_REPOS)
+    repositories {
+        google()
+        mavenCentral()
+    }
+}
+rootProject.name = "MeriTijori"
+include ':app'
+
